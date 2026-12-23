@@ -331,7 +331,7 @@ pub(crate) struct FrameRecord {
     /// True if this record or a descendant holds an [`OuterGroupBinding`].
     has_outer_groups: bool,
     /// Consecutive recycles where each lane of this pooled child record was oversized at low usage.
-    low_usage_frames: [u8; 11],
+    low_usage_frames: [u8; 12],
 }
 
 #[derive(Clone, Copy)]
@@ -342,6 +342,7 @@ struct RecordUsage {
     primitives: usize,
     monochrome_sprites: usize,
     subpixel_sprites: usize,
+    polychrome_sprites: usize,
     dispatch_nodes: usize,
     element_states: usize,
     layout_scopes: usize,
@@ -358,6 +359,7 @@ impl FrameRecord {
             primitives: self.paint_operations.primitives.len(),
             monochrome_sprites: self.paint_operations.monochrome_sprites.len(),
             subpixel_sprites: self.paint_operations.subpixel_sprites.len(),
+            polychrome_sprites: self.paint_operations.pictures().len(),
             dispatch_nodes: self.dispatch_nodes.len(),
             element_states: self.element_states.len(),
             layout_scopes: self.layout_scopes.len(),
@@ -411,6 +413,14 @@ impl FrameRecord {
             usage.subpixel_sprites,
             &mut counters[5],
         );
+        if let Some(pictures) = self.paint_operations.polychrome_sprites.as_deref_mut() {
+            shrink_lane(pictures, usage.polychrome_sprites, &mut counters[11]);
+            if pictures.capacity() == 0 {
+                self.paint_operations.polychrome_sprites = None;
+            }
+        } else {
+            counters[11] = 0;
+        }
         shrink_lane(
             &mut self.dispatch_nodes,
             usage.dispatch_nodes,
@@ -447,6 +457,7 @@ struct RootRecordRetention {
     primitives: BufferRetention,
     monochrome_sprites: BufferRetention,
     subpixel_sprites: BufferRetention,
+    polychrome_sprites: BufferRetention,
     dispatch_nodes: BufferRetention,
     element_states: BufferRetention,
     layout_scopes: BufferRetention,
@@ -458,6 +469,7 @@ struct RootRecordRetention {
     pending_primitives: Option<usize>,
     pending_monochrome_sprites: Option<usize>,
     pending_subpixel_sprites: Option<usize>,
+    pending_polychrome_sprites: Option<usize>,
     pending_dispatch_nodes: Option<usize>,
     pending_element_states: Option<usize>,
     pending_layout_scopes: Option<usize>,
@@ -541,6 +553,22 @@ impl RootRecordRetention {
             &mut self.pending_subpixel_sprites,
             usage.subpixel_sprites,
         );
+        let mut empty_pictures = Vec::new();
+        let pictures = record
+            .paint_operations
+            .polychrome_sprites
+            .as_deref_mut()
+            .unwrap_or(&mut empty_pictures);
+        Self::shrink_lane(
+            pictures,
+            other.map_or(0, |r| r.paint_operations.picture_capacity()),
+            &mut self.polychrome_sprites,
+            &mut self.pending_polychrome_sprites,
+            usage.polychrome_sprites,
+        );
+        if pictures.capacity() == 0 {
+            record.paint_operations.polychrome_sprites = None;
+        }
         Self::shrink_lane(
             &mut record.dispatch_nodes,
             other.map_or(0, |r| r.dispatch_nodes.capacity()),
@@ -2899,6 +2927,7 @@ mod tests {
             primitives: 0,
             monochrome_sprites: 0,
             subpixel_sprites: 0,
+            polychrome_sprites: 0,
             dispatch_nodes: 0,
             element_states: 0,
             layout_scopes: 0,
@@ -2925,6 +2954,10 @@ mod tests {
             .monochrome_sprites
             .reserve_exact(cap);
         let initial_cap = record.paint_operations.monochrome_sprites.capacity();
+        let picture_cap = (MAX_IDLE_POOLED_RECORD_BYTES * 3) / size_of::<crate::PolychromeSprite>();
+        record.paint_operations.polychrome_sprites =
+            Some(Box::new(Vec::with_capacity(picture_cap)));
+        let initial_picture_cap = record.paint_operations.picture_capacity();
         assert!(initial_cap * sprite_size > MAX_IDLE_POOLED_RECORD_BYTES);
         assert!(initial_cap * sprite_size < MAX_IDLE_FRAME_RECORD_BYTES);
 
@@ -2935,6 +2968,7 @@ mod tests {
             primitives: 0,
             monochrome_sprites: 0,
             subpixel_sprites: 0,
+            polychrome_sprites: 0,
             dispatch_nodes: 0,
             element_states: 0,
             layout_scopes: 0,
@@ -2947,9 +2981,14 @@ mod tests {
                 record.paint_operations.monochrome_sprites.capacity(),
                 initial_cap
             );
+            assert_eq!(
+                record.paint_operations.picture_capacity(),
+                initial_picture_cap
+            );
         }
         record.shrink_pooled_child(usage);
         assert_eq!(record.paint_operations.monochrome_sprites.capacity(), 0);
+        assert_eq!(record.paint_operations.picture_capacity(), 0);
     }
 
     #[test]
