@@ -1195,6 +1195,12 @@ impl Scene {
                     }
                     operations = rest;
                 }
+                PaintOperation::PolychromeSprites(range) => {
+                    for sprite in &recorded.pictures()[range.as_range()] {
+                        self.try_insert_primitive_owned((*sprite).into(), None);
+                    }
+                    operations = rest;
+                }
                 PaintOperation::AnimatedSprite(animated) => {
                     let (sprite, animation) = **animated;
                     self.insert_animated_sprite(sprite, animation);
@@ -1235,6 +1241,15 @@ impl Scene {
                                             sprites
                                                 .iter()
                                                 .map(|sprite| SubpixelSprite { order, ..*sprite }),
+                                        );
+                                    }
+                                    PaintOperation::PolychromeSprites(range) => {
+                                        let sprites = &recorded.pictures()[range.as_range()];
+                                        self.polychrome_sprites.extend(
+                                            sprites.iter().map(|sprite| PolychromeSprite {
+                                                order,
+                                                ..*sprite
+                                            }),
                                         );
                                     }
                                     PaintOperation::AnimatedSprite(_)
@@ -1300,6 +1315,11 @@ impl Scene {
                     let sprites = &recorded.subpixel_sprites[range.as_range()];
                     self.layer_primitives
                         .extend(sprites.iter().copied().map(Primitive::SubpixelSprite));
+                }
+                PaintOperation::PolychromeSprites(range) => {
+                    let sprites = &recorded.pictures()[range.as_range()];
+                    self.layer_primitives
+                        .extend(sprites.iter().copied().map(Primitive::PolychromeSprite));
                 }
                 PaintOperation::AnimatedSprite(_)
                 | PaintOperation::StartLayer
@@ -1915,6 +1935,7 @@ pub(crate) struct PaintOperations<C = ()> {
     pub(crate) primitives: Vec<Primitive>,
     pub(crate) monochrome_sprites: Vec<MonochromeSprite>,
     pub(crate) subpixel_sprites: Vec<SubpixelSprite>,
+    pub(crate) polychrome_sprites: Option<Box<Vec<PolychromeSprite>>>,
 }
 
 impl<C> Default for PaintOperations<C> {
@@ -1924,6 +1945,7 @@ impl<C> Default for PaintOperations<C> {
             primitives: Vec::new(),
             monochrome_sprites: Vec::new(),
             subpixel_sprites: Vec::new(),
+            polychrome_sprites: None,
         }
     }
 }
@@ -1935,11 +1957,25 @@ impl<C> PaintOperations<C> {
             primitives,
             monochrome_sprites,
             subpixel_sprites,
+            polychrome_sprites,
         } = self;
         operations.clear();
         primitives.clear();
         monochrome_sprites.clear();
         subpixel_sprites.clear();
+        if let Some(sprites) = polychrome_sprites {
+            sprites.clear();
+        }
+    }
+
+    pub(crate) fn pictures(&self) -> &[PolychromeSprite] {
+        self.polychrome_sprites
+            .as_deref()
+            .map_or(&[], Vec::as_slice)
+    }
+
+    pub(crate) fn picture_capacity(&self) -> usize {
+        self.polychrome_sprites.as_deref().map_or(0, Vec::capacity)
     }
 
     #[inline(always)]
@@ -1953,19 +1989,71 @@ impl<C> PaintOperations<C> {
                 self.subpixel_sprites.push(sprite);
                 SubpixelSprite::end_run(self, 1);
             }
-            primitive => {
-                self.primitives.push(primitive);
-                let end = self.primitives.len() as u32;
-                if let Some(PaintOperation::Primitives(run)) = self.operations.last_mut() {
-                    run.end = end;
-                } else {
-                    self.operations.push(PaintOperation::Primitives(SpriteRun {
-                        start: end - 1,
-                        end,
-                    }));
-                }
-            }
+            Primitive::PolychromeSprite(sprite) => self.push_picture(sprite),
+            primitive => self.push_general_primitive(primitive),
         }
+    }
+
+    fn push_general_primitive(&mut self, primitive: Primitive) {
+        self.primitives.push(primitive);
+        let end = self.primitives.len() as u32;
+        if let Some(PaintOperation::Primitives(run)) = self.operations.last_mut() {
+            run.end = end;
+        } else {
+            self.operations.push(PaintOperation::Primitives(SpriteRun {
+                start: end - 1,
+                end,
+            }));
+        }
+    }
+
+    fn push_picture(&mut self, sprite: PolychromeSprite) {
+        if let Some(PaintOperation::PolychromeSprites(run)) = self.operations.last_mut() {
+            let pictures = self
+                .polychrome_sprites
+                .as_mut()
+                .expect("picture run has storage");
+            pictures.push(sprite);
+            run.end = pictures.len() as u32;
+            return;
+        }
+
+        // Keep isolated pictures in the ordinary primitive run. A long consecutive
+        // run saves enough space to justify its separate allocation and run header.
+        const MIN_PICTURES: usize = 8;
+        let Some(PaintOperation::Primitives(run)) = self.operations.last_mut() else {
+            self.push_general_primitive(sprite.into());
+            return;
+        };
+        let count = run.as_range().len();
+        let preceding = MIN_PICTURES - 1;
+        if count < preceding
+            || !self.primitives[self.primitives.len() - preceding..]
+                .iter()
+                .all(|primitive| matches!(primitive, Primitive::PolychromeSprite(_)))
+        {
+            self.push_general_primitive(sprite.into());
+            return;
+        }
+
+        let pictures = self.polychrome_sprites.get_or_insert_with(Default::default);
+        let start = pictures.len() as u32;
+        for primitive in self.primitives.drain(self.primitives.len() - preceding..) {
+            let Primitive::PolychromeSprite(picture) = primitive else {
+                unreachable!()
+            };
+            pictures.push(picture);
+        }
+        pictures.push(sprite);
+        run.end -= preceding as u32;
+        if run.start == run.end {
+            self.operations.pop();
+        }
+        self.operations
+            .push(PaintOperation::PolychromeSprites(SpriteRun {
+                start,
+                end: pictures.len() as u32,
+            }));
     }
 
     pub(crate) fn push_animated_sprite(
@@ -1985,7 +2073,7 @@ impl<C> PaintOperations<C> {
 
     /// The atlas tiles of all sprites, in no particular order.
     pub(crate) fn tiles(&self) -> impl Iterator<Item = AtlasTile> + '_ {
-        let polychrome = self.primitives.iter().filter_map(|primitive| {
+        let individual_pictures = self.primitives.iter().filter_map(|primitive| {
             if let Primitive::PolychromeSprite(sprite) = primitive {
                 Some(sprite.tile)
             } else {
@@ -2003,7 +2091,8 @@ impl<C> PaintOperations<C> {
             .iter()
             .map(|sprite| sprite.tile)
             .chain(self.subpixel_sprites.iter().map(|sprite| sprite.tile))
-            .chain(polychrome)
+            .chain(individual_pictures)
+            .chain(self.pictures().iter().map(|sprite| sprite.tile))
             .chain(animated)
     }
 
@@ -2027,6 +2116,7 @@ impl<C> PaintOperations<C> {
             + self.primitives.capacity()
             + self.monochrome_sprites.capacity()
             + self.subpixel_sprites.capacity()
+            + self.picture_capacity()
     }
 }
 
@@ -2142,10 +2232,11 @@ impl<S: GlyphSprite, C> Drop for SpriteRecorder<'_, S, C> {
 
 #[derive(Clone)]
 pub(crate) enum PaintOperation<C> {
-    /// A contiguous run of non-glyph primitives stored in `PaintOperations::primitives`.
+    /// A contiguous run of ordinary primitives stored in `PaintOperations::primitives`.
     Primitives(SpriteRun),
     MonochromeSprites(SpriteRun),
     SubpixelSprites(SpriteRun),
+    PolychromeSprites(SpriteRun),
     AnimatedSprite(Box<(MonochromeSprite, SpriteAnimation)>),
     StartLayer,
     FlatLayer(FlatLayerHeader),
@@ -3826,12 +3917,32 @@ mod tests {
                 transformation: first.transformation,
             };
             subpixel.tile.texture_id.kind = crate::AtlasTextureKind::Subpixel;
+            let mut poly_tile = first.tile;
+            poly_tile.texture_id.kind = crate::AtlasTextureKind::Polychrome;
+            let poly = PolychromeSprite {
+                order: 0,
+                corner_curve: Default::default(),
+                pad: 0,
+                tile: poly_tile,
+                grayscale: false.into(),
+                opacity: 1.,
+                bounds: first.bounds,
+                content_mask: first.content_mask,
+                corner_radii: Corners::default(),
+            };
             for primitive in [
                 Primitive::from(first),
                 make_mono_at(x + 3., 0., 0).into(),
                 quad(x).into(),
                 subpixel.into(),
+                poly.into(),
             ] {
+                layer.record_primitive(&primitive, primitive.clipped_bounds());
+                direct.insert_primitive(primitive.clone());
+                recorded.push_primitive(primitive);
+            }
+            for _ in 0..7 {
+                let primitive = Primitive::from(poly);
                 layer.record_primitive(&primitive, primitive.clipped_bounds());
                 direct.insert_primitive(primitive.clone());
                 recorded.push_primitive(primitive);
@@ -3857,6 +3968,7 @@ mod tests {
             assert_eq!(replayed.underlines, direct.underlines);
             assert_eq!(replayed.monochrome_sprites, direct.monochrome_sprites);
             assert_eq!(replayed.subpixel_sprites, direct.subpixel_sprites);
+            assert_eq!(replayed.polychrome_sprites, direct.polychrome_sprites);
         }
     }
 
@@ -5566,20 +5678,26 @@ mod tests {
         ops.push_primitive(shadow.into());
         layer.record_primitive(&mono.into(), bounds);
         ops.push_primitive(mono.into());
+        for _ in 0..8 {
+            layer.record_primitive(&poly.into(), bounds);
+            ops.push_primitive(poly.into());
+        }
         ops.pop_layer(Some(layer));
         ops.push_primitive(poly.into());
         ops.push_animated_sprite(anim_sprite, anim);
 
         // Consecutive non-sprite primitives merge into one Primitives op both outside and inside FlatLayer.
         assert_eq!(ops.primitives.len(), 5);
+        assert_eq!(ops.pictures().len(), 8);
         assert!(matches!(
             ops.operations.as_slice(),
             [
                 PaintOperation::Primitives(SpriteRun { start: 0, end: 2 }),
                 PaintOperation::MonochromeSprites(SpriteRun { start: 0, end: 1 }),
-                PaintOperation::FlatLayer(FlatLayerHeader { len: 2, .. }),
+                PaintOperation::FlatLayer(FlatLayerHeader { len: 3, .. }),
                 PaintOperation::Primitives(SpriteRun { start: 2, end: 4 }),
                 PaintOperation::MonochromeSprites(SpriteRun { start: 1, end: 2 }),
+                PaintOperation::PolychromeSprites(SpriteRun { start: 0, end: 8 }),
                 PaintOperation::EndLayer,
                 PaintOperation::Primitives(SpriteRun { start: 4, end: 5 }),
                 PaintOperation::AnimatedSprite(_),
@@ -5587,7 +5705,7 @@ mod tests {
         ));
 
         let tiles: Vec<_> = ops.tiles().collect();
-        assert_eq!(tiles.len(), 4);
+        assert_eq!(tiles.len(), 12);
         assert!(tiles.contains(&mono_tile));
         assert!(tiles.contains(&poly_tile));
         assert!(tiles.contains(&anim_tile));
@@ -5598,7 +5716,69 @@ mod tests {
         assert_eq!(replayed.quads.len(), 2);
         assert_eq!(replayed.shadows.len(), 2);
         assert_eq!(replayed.monochrome_sprites.len(), 3);
-        assert_eq!(replayed.polychrome_sprites.len(), 1);
+        assert_eq!(replayed.polychrome_sprites.len(), 9);
+    }
+
+    #[test]
+    fn recorded_picture_runs_use_typed_storage_and_preserve_order() {
+        let bounds = square(0.);
+        let mut ops: PaintOperations = PaintOperations::default();
+        let mut direct = Scene::default();
+        let mut alternating: PaintOperations = PaintOperations::default();
+        let count = 4096u32;
+        for id in 0..count {
+            let sprite = PolychromeSprite {
+                order: 0,
+                corner_curve: Default::default(),
+                pad: 0,
+                tile: AtlasTile {
+                    texture_id: AtlasTextureId {
+                        index: 0,
+                        kind: crate::AtlasTextureKind::Polychrome,
+                    },
+                    tile_id: crate::TileId(id),
+                    padding: 0,
+                    bounds: Bounds::default(),
+                },
+                grayscale: false.into(),
+                opacity: 1.,
+                bounds,
+                content_mask: ContentMask { bounds },
+                corner_radii: Corners::default(),
+            };
+            ops.push_primitive(sprite.into());
+            direct.insert_primitive(sprite);
+            alternating.push_primitive(sprite.into());
+            alternating.push_primitive(quad(0.).into());
+        }
+        assert_eq!(alternating.picture_capacity(), 0);
+        assert_eq!(alternating.primitives.len(), 2 * count as usize);
+        assert!(
+            matches!(alternating.operations.as_slice(), [PaintOperation::Primitives(SpriteRun { start: 0, end })] if *end == 2 * count)
+        );
+        assert_eq!(alternating.tiles().count(), count as usize);
+        assert!(ops.primitives.is_empty());
+        assert!(ops.primitives.capacity() <= 8);
+        assert_eq!(ops.pictures().len(), count as usize);
+        assert!(
+            matches!(ops.operations.as_slice(), [PaintOperation::PolychromeSprites(SpriteRun { start: 0, end })] if *end == count)
+        );
+        let before = count as usize * std::mem::size_of::<Primitive>();
+        let after = ops.picture_capacity() * std::mem::size_of::<PolychromeSprite>()
+            + ops.primitives.capacity() * std::mem::size_of::<Primitive>()
+            + std::mem::size_of::<Vec<PolychromeSprite>>()
+            + std::mem::size_of::<Option<Box<Vec<PolychromeSprite>>>>();
+        assert!(
+            after < before,
+            "{before} bytes before vs {after} bytes after"
+        );
+        eprintln!("recorded picture storage: {before} bytes before, {after} bytes after");
+        let mut replayed = Scene::default();
+        replayed.replay_operations(&ops, &mut |_, _| {});
+        assert_eq!(batch_labels(&mut replayed), batch_labels(&mut direct));
+        assert_eq!(replayed.polychrome_sprites, direct.polychrome_sprites);
+        ops.clear();
+        assert_eq!(ops.tiles().count(), 0);
     }
 
     #[test]
